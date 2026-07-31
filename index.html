@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ERP Dashboard</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { font-family: 'Segoe UI', Arial, sans-serif; background: #f0f2f5; padding: 20px; }
+        .header { background: #1a1a2e; color: white; padding: 20px; border-radius: 12px; margin-bottom: 20px; }
+        .header h1 { font-size: 24px; }
+        .header small { color: #a8b2d1; }
+        .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 20px; }
+        .kpi-card { background: white; padding: 20px; border-radius: 12px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+        .kpi-card .label { color: #6c757d; font-size: 12px; text-transform: uppercase; }
+        .kpi-card .value { font-size: 28px; font-weight: bold; margin-top: 4px; }
+        .kpi-card .value.green { color: #2ecc71; }
+        .kpi-card .value.red { color: #e74c3c; }
+        .kpi-card .value.blue { color: #3498db; }
+        .kpi-card .value.orange { color: #f39c12; }
+        .section { background: white; border-radius: 12px; padding: 20px; margin-bottom: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
+        .section h2 { font-size: 16px; color: #1a1a2e; margin-bottom: 12px; border-bottom: 2px solid #f1f3f5; padding-bottom: 8px; }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; }
+        th { text-align: left; padding: 8px 12px; background: #f8f9fa; font-weight: 600; }
+        td { padding: 8px 12px; border-bottom: 1px solid #f1f3f5; }
+        .status { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; }
+        .status.active { background: #d4edda; color: #155724; }
+        .status.inactive { background: #f8d7da; color: #721c24; }
+        .loading { text-align: center; padding: 40px; color: #6c757d; }
+        .error { background: #f8d7da; color: #721c24; padding: 16px; border-radius: 8px; margin-bottom: 16px; }
+        .last-updated { color: #6c757d; font-size: 12px; text-align: right; margin-top: 8px; }
+        .refresh-btn { background: #e94560; color: white; border: none; padding: 8px 16px; border-radius: 8px; cursor: pointer; font-size: 13px; }
+        .refresh-btn:hover { background: #c73652; }
+        .row { display: flex; justify-content: space-between; align-items: center; }
+        .positive { color: #2ecc71; }
+        .negative { color: #e74c3c; }
+        @media (max-width: 600px) { .kpi-grid { grid-template-columns: 1fr 1fr; } }
+    </style>
+</head>
+<body>
+
+<div class="header">
+    <div class="row">
+        <div>
+            <h1>📊 ERP Dashboard</h1>
+            <small>Real-time overview from SQLite Cloud</small>
+        </div>
+        <button class="refresh-btn" onclick="loadData()">🔄 Refresh</button>
+    </div>
+</div>
+
+<div id="content">
+    <div class="loading">Loading dashboard data...</div>
+</div>
+
+<div class="last-updated" id="lastUpdated"></div>
+
+<script>
+// ============================================================
+// CONFIGURATION
+// ============================================================
+const SQLITE_CLOUD_URL = 'sqlitecloud://cjja8z6pvz.g4.sqlite.cloud:8860/cool-depot.sqlite?apikey=bmJZ0l1RTFCoxS0Au17c0iofzZmrDn2Db94v0YtV9Uw';
+
+// ============================================================
+// SQLITE CLOUD REST API HELPER
+// ============================================================
+async function querySQLite(sql) {
+    const url = `https://sqlitecloud.io/api/v1/query`;
+    const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ 
+            connection_string: SQLITE_CLOUD_URL,
+            query: sql 
+        })
+    });
+    
+    if (!response.ok) {
+        throw new Error(`Query failed: ${response.status}`);
+    }
+    
+    return await response.json();
+}
+
+// ============================================================
+// DATA LOADER
+// ============================================================
+async function loadData() {
+    const content = document.getElementById('content');
+    content.innerHTML = '<div class="loading">Loading dashboard data...</div>';
+    
+    try {
+        // Fetch all data in parallel
+        const [
+            accounts,
+            parties,
+            sales,
+            purchases,
+            items,
+            stock,
+            journalTotals
+        ] = await Promise.all([
+            querySQLite("SELECT account_code, account_name, account_type, opening_balance FROM accounts WHERE is_active = 1 ORDER BY account_code"),
+            querySQLite("SELECT code, name, party_type, credit_limit, is_active FROM parties ORDER BY name"),
+            querySQLite("SELECT COUNT(*) as count, COALESCE(SUM(total_amount), 0) as total FROM sales_invoices WHERE status != 'CANCELLED'"),
+            querySQLite("SELECT COUNT(*) as count, COALESCE(SUM(total_amount), 0) as total FROM purchase_invoices WHERE status != 'CANCELLED'"),
+            querySQLite("SELECT COUNT(*) as count FROM items WHERE is_active = 1"),
+            querySQLite("SELECT COALESCE(SUM(quantity_in_stock * purchase_price), 0) as inventory_value FROM stock_batches WHERE is_active = 1"),
+            querySQLite("SELECT COALESCE(SUM(debit), 0) as revenue FROM journal_entry_lines jel JOIN journal_entries je ON je.id = jel.journal_entry_id JOIN accounts a ON a.id = jel.account_id WHERE a.account_type = 'REVENUE' AND je.is_posted = 1")
+        ]);
+        
+        // Build dashboard HTML
+        const salesTotal = sales?.[0]?.total || 0;
+        const purchasesTotal = purchases?.[0]?.total || 0;
+        const revenueTotal = journalTotals?.[0]?.revenue || 0;
+        const inventoryValue = stock?.[0]?.inventory_value || 0;
+        const itemCount = items?.[0]?.count || 0;
+        
+        // Get cash balance
+        const cash = await querySQLite("SELECT COALESCE(SUM(debit - credit), 0) as balance FROM journal_entry_lines jel JOIN journal_entries je ON je.id = jel.journal_entry_id JOIN accounts a ON a.id = jel.account_id WHERE a.account_code = '1000' AND je.is_posted = 1");
+        const cashBalance = cash?.[0]?.balance || 0;
+        
+        // Get bank balance
+        const bank = await querySQLite("SELECT COALESCE(SUM(debit - credit), 0) as balance FROM journal_entry_lines jel JOIN journal_entries je ON je.id = jel.journal_entry_id JOIN accounts a ON a.id = jel.account_id WHERE a.account_code = '1010' AND je.is_posted = 1");
+        const bankBalance = bank?.[0]?.balance || 0;
+        
+        content.innerHTML = `
+            <!-- KPI Cards -->
+            <div class="kpi-grid">
+                <div class="kpi-card">
+                    <div class="label">💰 Cash in Hand</div>
+                    <div class="value green">Rs. ${cashBalance.toLocaleString(undefined, {minimumFractionDigits: 2})}</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="label">🏦 Bank Balance</div>
+                    <div class="value blue">Rs. ${bankBalance.toLocaleString(undefined, {minimumFractionDigits: 2})}</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="label">📦 Inventory Value</div>
+                    <div class="value orange">Rs. ${inventoryValue.toLocaleString(undefined, {minimumFractionDigits: 2})}</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="label">📊 Revenue</div>
+                    <div class="value green">Rs. ${revenueTotal.toLocaleString(undefined, {minimumFractionDigits: 2})}</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="label">📋 Total Items</div>
+                    <div class="value blue">${itemCount}</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="label">🛒 Sales</div>
+                    <div class="value green">Rs. ${salesTotal.toLocaleString(undefined, {minimumFractionDigits: 2})}</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="label">📦 Purchases</div>
+                    <div class="value red">Rs. ${purchasesTotal.toLocaleString(undefined, {minimumFractionDigits: 2})}</div>
+                </div>
+                <div class="kpi-card">
+                    <div class="label">📈 Profit</div>
+                    <div class="value ${revenueTotal - purchasesTotal >= 0 ? 'green' : 'red'}">Rs. ${(revenueTotal - purchasesTotal).toLocaleString(undefined, {minimumFractionDigits: 2})}</div>
+                </div>
+            </div>
+            
+            <!-- Parties -->
+            <div class="section">
+                <h2>👥 Parties (${parties?.length || 0})</h2>
+                ${parties && parties.length > 0 ? `
+                <table>
+                    <tr><th>Code</th><th>Name</th><th>Type</th><th>Credit Limit</th><th>Status</th></tr>
+                    ${parties.slice(0, 20).map(p => `
+                        <tr>
+                            <td><strong>${p.code}</strong></td>
+                            <td>${p.name}</td>
+                            <td>${p.party_type}</td>
+                            <td>Rs. ${(p.credit_limit || 0).toLocaleString()}</td>
+                            <td><span class="status ${p.is_active ? 'active' : 'inactive'}">${p.is_active ? 'Active' : 'Inactive'}</span></td>
+                        </tr>
+                    `).join('')}
+                </table>
+                ${parties.length > 20 ? `<div style="margin-top:8px;color:#6c757d;">Showing 20 of ${parties.length}</div>` : ''}
+                ` : '<div style="color:#6c757d;">No parties found</div>'}
+            </div>
+            
+            <!-- Accounts -->
+            <div class="section">
+                <h2>📊 Chart of Accounts (${accounts?.length || 0})</h2>
+                ${accounts && accounts.length > 0 ? `
+                <table>
+                    <tr><th>Code</th><th>Name</th><th>Type</th><th>Opening Balance</th></tr>
+                    ${accounts.slice(0, 30).map(a => `
+                        <tr>
+                            <td><strong>${a.account_code}</strong></td>
+                            <td>${a.account_name}</td>
+                            <td>${a.account_type}</td>
+                            <td>Rs. ${(a.opening_balance || 0).toLocaleString(undefined, {minimumFractionDigits: 2})}</td>
+                        </tr>
+                    `).join('')}
+                </table>
+                ${accounts.length > 30 ? `<div style="margin-top:8px;color:#6c757d;">Showing 30 of ${accounts.length}</div>` : ''}
+                ` : '<div style="color:#6c757d;">No accounts found</div>'}
+            </div>
+        `;
+        
+        document.getElementById('lastUpdated').textContent = `Last updated: ${new Date().toLocaleString()}`;
+        
+    } catch (error) {
+        content.innerHTML = `<div class="error">❌ Error loading data: ${error.message}</div>`;
+        console.error('Dashboard error:', error);
+    }
+}
+
+// Load data on page load
+loadData();
+
+// Auto-refresh every 60 seconds
+setInterval(loadData, 60000);
+</script>
+
+</body>
+</html>
