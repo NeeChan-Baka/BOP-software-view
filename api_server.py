@@ -1,74 +1,70 @@
 import os
 import sys
-import requests
 import json
+import requests
 from datetime import datetime
 from flask import Flask, jsonify, send_from_directory, request
 from flask_cors import CORS
+import logging
+
+# Setup logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = Flask(__name__, static_folder='static', static_url_path='')
 CORS(app)
 
 # ============================================================
-# SQLITE CLOUD WEBLITE API - CORRECT HOST
+# SQLITE CLOUD REST API (Works on PythonAnywhere)
 # ============================================================
 API_KEY = "bmJZ0l1RTFCoxS0Au17c0iofzZmrDn2Db94v0YtV9Uw"
 DATABASE = "cool-depot.sqlite"
 PROJECT_ID = "cjja8z6pvz"
-HOST = "g4.sqlite.cloud"  # ← CORRECT: includes g4
 
-# Try both possible endpoints
-API_URLS = [
-    # f"https://{PROJECT_ID}.{HOST}/v2/weblite/sql",
-    # f"https://{PROJECT_ID}.g4.sqlite.cloud/v2/weblite/sql",
-    f"https://cjja8z6pvz.g4.sqlite.cloud/v2/weblite/sql",
-]
+# Use the REST API endpoint (port 443 - HTTPS)
+API_URL = f"https://{PROJECT_ID}.g4.sqlite.cloud/v2/weblite/sql"
 
 def rest_query(sql: str) -> list:
-    """Execute SQL via Weblite API - try multiple endpoints."""
-    for url in API_URLS:
-        try:
-            headers = {
-                "Authorization": f"Bearer {API_KEY}",
-                "Content-Type": "application/json"
-            }
-            
-            body = {
-                "sql": sql,
-                "database": DATABASE
-            }
-            
-            print(f"Trying: {url}")
-            
-            response = requests.post(
-                url,
-                headers=headers,
-                json=body,
-                timeout=30
-            )
-            
-            if response.status_code == 200:
-                data = response.json()
-                if "data" in data:
-                    return data["data"]
-                elif "rows" in data:
-                    columns = data.get("columns", [])
-                    rows = data.get("rows", [])
-                    if columns and rows:
-                        return [dict(zip(columns, row)) for row in rows]
-                    return rows
-                return []
-            else:
-                print(f"  Failed: {response.status_code}")
-                continue
-        except Exception as e:
-            print(f"  Error: {e}")
-            continue
+    """Execute SQL via REST API - works on PythonAnywhere"""
+    headers = {
+        "Authorization": f"Bearer {API_KEY}",
+        "Content-Type": "application/json"
+    }
     
-    return []
+    body = {
+        "sql": sql,
+        "database": DATABASE
+    }
+    
+    try:
+        response = requests.post(
+            API_URL,
+            headers=headers,
+            json=body,
+            timeout=30
+        )
+        
+        if response.status_code == 200:
+            data = response.json()
+            if "data" in data:
+                return data["data"]
+            elif "rows" in data:
+                columns = data.get("columns", [])
+                rows = data.get("rows", [])
+                if columns and rows:
+                    return [dict(zip(columns, row)) for row in rows]
+                return rows
+            return []
+        else:
+            logger.error(f"API Error: {response.status_code} - {response.text[:200]}")
+            return []
+    except Exception as e:
+        logger.error(f"API Exception: {e}")
+        return []
 
 def query(sql: str, params: tuple = ()) -> list:
-    """Execute SQL with parameter substitution."""
+    """Execute SQL with parameter substitution"""
+    # Simple parameter substitution for SQLite
     for p in params:
         if isinstance(p, str):
             sql = sql.replace('?', f"'{p}'", 1)
@@ -96,19 +92,27 @@ def static_files(path):
 # ============================================================
 @app.route("/api/test")
 def test_connection():
+    """Test the SQLite Cloud REST API connection"""
     try:
-        result = rest_query("SELECT 1 as test, datetime('now') as now LIMIT 1")
-        return jsonify({
-            "success": True,
-            "message": "✅ Database connected via Weblite API!",
-            "result": result,
-            "urls_tried": API_URLS
-        }), 200
+        result = rest_query("SELECT 1 as test, datetime('now') as now, 'SQLite Cloud REST API' as source LIMIT 1")
+        if result:
+            return jsonify({
+                "success": True,
+                "message": "✅ Connected to SQLite Cloud via REST API!",
+                "result": result,
+                "api_url": API_URL
+            })
+        else:
+            return jsonify({
+                "success": False,
+                "message": "❌ No data returned from API",
+                "api_url": API_URL
+            }), 500
     except Exception as e:
         return jsonify({
-            "success": False, 
+            "success": False,
             "error": str(e),
-            "urls_tried": API_URLS
+            "api_url": API_URL
         }), 500
 
 # ============================================================
@@ -119,18 +123,29 @@ def get_dashboard():
     try:
         today = datetime.now().strftime("%Y-%m-%d")
         
+        # Test connection first
+        test = rest_query("SELECT 1 LIMIT 1")
+        if not test:
+            return jsonify({
+                "success": False,
+                "error": "Database connection failed. Please check /api/test"
+            }), 503
+        
+        # Today's sales
         sales_today = query("""
             SELECT COALESCE(SUM(total_amount), 0) as total, COUNT(*) as count
             FROM sales_invoices 
             WHERE date(invoice_date) = date(?) AND status != 'CANCELLED'
         """, (today,))
         
+        # Today's purchases
         purchases_today = query("""
             SELECT COALESCE(SUM(total_amount), 0) as total, COUNT(*) as count
             FROM purchase_invoices 
             WHERE date(invoice_date) = date(?) AND status != 'CANCELLED'
         """, (today,))
         
+        # Cash balance
         cash = query("""
             SELECT COALESCE(SUM(debit - credit), 0) as balance
             FROM journal_entry_lines jel
@@ -139,6 +154,7 @@ def get_dashboard():
             WHERE a.account_code = '1000' AND je.is_posted = 1
         """)
         
+        # Bank balance
         bank = query("""
             SELECT COALESCE(SUM(debit - credit), 0) as balance
             FROM journal_entry_lines jel
@@ -147,6 +163,7 @@ def get_dashboard():
             WHERE a.account_code = '1010' AND je.is_posted = 1
         """)
         
+        # Revenue
         revenue = query("""
             SELECT COALESCE(SUM(credit), 0) as total
             FROM journal_entry_lines jel
@@ -155,29 +172,36 @@ def get_dashboard():
             WHERE a.account_type = 'REVENUE' AND je.is_posted = 1
         """)
         
+        # Inventory value
         inventory = query("""
             SELECT COALESCE(SUM(quantity_in_stock * purchase_price), 0) as value
             FROM stock_batches WHERE is_active = 1
         """)
         
+        # Total items
         items = query("SELECT COUNT(*) as count FROM items WHERE is_active = 1")
+        
+        # Total parties
         parties = query("SELECT COUNT(*) as count FROM parties WHERE is_active = 1")
         
-        recent = query("""
+        # Recent sales
+        recent_sales = query("""
             SELECT invoice_number as reference, invoice_date as date, 
                    'Sales' as type, total_amount as amount
             FROM sales_invoices WHERE status != 'CANCELLED' 
             ORDER BY invoice_date DESC LIMIT 5
         """)
         
-        recent_p = query("""
+        # Recent purchases
+        recent_purchases = query("""
             SELECT invoice_number as reference, invoice_date as date, 
                    'Purchase' as type, total_amount as amount
             FROM purchase_invoices WHERE status != 'CANCELLED' 
             ORDER BY invoice_date DESC LIMIT 5
         """)
         
-        all_recent = recent + recent_p
+        # Combine and sort
+        all_recent = recent_sales + recent_purchases
         all_recent.sort(key=lambda x: x['date'], reverse=True)
         
         return jsonify({
@@ -202,6 +226,7 @@ def get_dashboard():
             }
         })
     except Exception as e:
+        logger.error(f"Dashboard error: {e}")
         return jsonify({"success": False, "error": str(e)}), 500
 
 # ============================================================
@@ -209,74 +234,94 @@ def get_dashboard():
 # ============================================================
 @app.route("/api/parties")
 def get_parties():
-    parties = query("SELECT * FROM parties WHERE is_active = 1 ORDER BY name")
-    return jsonify({"success": True, "data": parties})
+    try:
+        parties = query("SELECT * FROM parties WHERE is_active = 1 ORDER BY name")
+        return jsonify({"success": True, "data": parties})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 @app.route("/api/items")
 def get_items():
-    items = query("""
-        SELECT i.*, COALESCE(SUM(sb.quantity_in_stock), 0) as current_stock,
-               COALESCE(SUM(sb.quantity_in_stock * sb.purchase_price), 0) as stock_value
-        FROM items i
-        LEFT JOIN stock_batches sb ON sb.item_id = i.id AND sb.is_active = 1
-        WHERE i.is_active = 1
-        GROUP BY i.id
-        ORDER BY i.item_code
-    """)
-    return jsonify({"success": True, "data": items})
+    try:
+        items = query("""
+            SELECT i.*, 
+                   COALESCE(SUM(sb.quantity_in_stock), 0) as current_stock,
+                   COALESCE(SUM(sb.quantity_in_stock * sb.purchase_price), 0) as stock_value
+            FROM items i
+            LEFT JOIN stock_batches sb ON sb.item_id = i.id AND sb.is_active = 1
+            WHERE i.is_active = 1
+            GROUP BY i.id
+            ORDER BY i.item_code
+        """)
+        return jsonify({"success": True, "data": items})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 @app.route("/api/invoices/sales")
 def get_sales_invoices():
-    invoices = query("""
-        SELECT si.*, p.name as customer_name
-        FROM sales_invoices si
-        JOIN parties p ON p.id = si.customer_id
-        WHERE si.status != 'CANCELLED'
-        ORDER BY si.invoice_date DESC LIMIT 50
-    """)
-    return jsonify({"success": True, "data": invoices})
+    try:
+        invoices = query("""
+            SELECT si.*, p.name as customer_name
+            FROM sales_invoices si
+            JOIN parties p ON p.id = si.customer_id
+            WHERE si.status != 'CANCELLED'
+            ORDER BY si.invoice_date DESC LIMIT 50
+        """)
+        return jsonify({"success": True, "data": invoices})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 @app.route("/api/invoices/purchases")
 def get_purchase_invoices():
-    invoices = query("""
-        SELECT pi.*, p.name as supplier_name
-        FROM purchase_invoices pi
-        JOIN parties p ON p.id = pi.supplier_id
-        WHERE pi.status != 'CANCELLED'
-        ORDER BY pi.invoice_date DESC LIMIT 50
-    """)
-    return jsonify({"success": True, "data": invoices})
+    try:
+        invoices = query("""
+            SELECT pi.*, p.name as supplier_name
+            FROM purchase_invoices pi
+            JOIN parties p ON p.id = pi.supplier_id
+            WHERE pi.status != 'CANCELLED'
+            ORDER BY pi.invoice_date DESC LIMIT 50
+        """)
+        return jsonify({"success": True, "data": invoices})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 @app.route("/api/accounts")
 def get_accounts():
-    accounts = query("""
-        SELECT a.*, COALESCE(SUM(jel.debit - jel.credit), 0) as current_balance
-        FROM accounts a
-        LEFT JOIN journal_entry_lines jel ON jel.account_id = a.id
-        LEFT JOIN journal_entries je ON je.id = jel.journal_entry_id AND je.is_posted = 1
-        WHERE a.is_active = 1
-        GROUP BY a.id
-        ORDER BY a.account_code
-    """)
-    return jsonify({"success": True, "data": accounts})
+    try:
+        accounts = query("""
+            SELECT a.*, 
+                   COALESCE(SUM(jel.debit - jel.credit), 0) as current_balance
+            FROM accounts a
+            LEFT JOIN journal_entry_lines jel ON jel.account_id = a.id
+            LEFT JOIN journal_entries je ON je.id = jel.journal_entry_id AND je.is_posted = 1
+            WHERE a.is_active = 1
+            GROUP BY a.id
+            ORDER BY a.account_code
+        """)
+        return jsonify({"success": True, "data": accounts})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 @app.route("/api/stock")
 def get_stock():
-    stock = query("""
-        SELECT i.item_code, i.item_name, i.unit, i.minimum_stock,
-               COALESCE(SUM(sb.quantity_in_stock), 0) as total_stock,
-               COALESCE(SUM(sb.quantity_in_stock * sb.purchase_price), 0) as total_value,
-               COUNT(DISTINCT sb.batch_number) as batch_count
-        FROM items i
-        LEFT JOIN stock_batches sb ON sb.item_id = i.id AND sb.is_active = 1
-        WHERE i.is_active = 1
-        GROUP BY i.id
-        ORDER BY total_stock DESC
-    """)
-    return jsonify({"success": True, "data": stock})
+    try:
+        stock = query("""
+            SELECT i.item_code, i.item_name, i.unit, i.minimum_stock,
+                   COALESCE(SUM(sb.quantity_in_stock), 0) as total_stock,
+                   COALESCE(SUM(sb.quantity_in_stock * sb.purchase_price), 0) as total_value,
+                   COUNT(DISTINCT sb.batch_number) as batch_count
+            FROM items i
+            LEFT JOIN stock_batches sb ON sb.item_id = i.id AND sb.is_active = 1
+            WHERE i.is_active = 1
+            GROUP BY i.id
+            ORDER BY total_stock DESC
+        """)
+        return jsonify({"success": True, "data": stock})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 # ============================================================
-# REPORTS
+# TRIAL BALANCE
 # ============================================================
 @app.route("/api/reports/trial-balance")
 def get_trial_balance():
@@ -369,37 +414,40 @@ def get_trial_balance():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
+# ============================================================
+# PROFIT & LOSS
+# ============================================================
 @app.route("/api/reports/profit-loss")
 def get_profit_loss():
     try:
         date_from = request.args.get('from', datetime.now().replace(day=1).strftime("%Y-%m-%d"))
         date_to = request.args.get('to', datetime.now().strftime("%Y-%m-%d"))
         
-        revenue = query(f"""
+        revenue = query("""
             SELECT a.account_code, a.account_name,
                    COALESCE(SUM(jel.credit - jel.debit), 0) as amount
             FROM accounts a
             LEFT JOIN journal_entry_lines jel ON jel.account_id = a.id
             LEFT JOIN journal_entries je ON je.id = jel.journal_entry_id
             WHERE a.account_type = 'REVENUE' AND a.is_active = 1 
-            AND je.is_posted = 1 AND je.entry_date >= '{date_from}' AND je.entry_date <= '{date_to}'
+            AND je.is_posted = 1 AND je.entry_date >= ? AND je.entry_date <= ?
             GROUP BY a.id
             HAVING amount != 0
             ORDER BY a.account_code
-        """)
+        """, (date_from, date_to))
         
-        expenses = query(f"""
+        expenses = query("""
             SELECT a.account_code, a.account_name,
                    COALESCE(SUM(jel.debit - jel.credit), 0) as amount
             FROM accounts a
             LEFT JOIN journal_entry_lines jel ON jel.account_id = a.id
             LEFT JOIN journal_entries je ON je.id = jel.journal_entry_id
             WHERE a.account_type = 'EXPENSE' AND a.is_active = 1 
-            AND je.is_posted = 1 AND je.entry_date >= '{date_from}' AND je.entry_date <= '{date_to}'
+            AND je.is_posted = 1 AND je.entry_date >= ? AND je.entry_date <= ?
             GROUP BY a.id
             HAVING amount != 0
             ORDER BY a.account_code
-        """)
+        """, (date_from, date_to))
         
         sales = []
         other_income = []
@@ -459,6 +507,9 @@ def get_profit_loss():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
+# ============================================================
+# BALANCE SHEET
+# ============================================================
 @app.route("/api/reports/balance-sheet")
 def get_balance_sheet():
     try:
@@ -525,13 +576,16 @@ def get_balance_sheet():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
+# ============================================================
+# CASH BOOK
+# ============================================================
 @app.route("/api/reports/cash-book")
 def get_cash_book():
     try:
         date_from = request.args.get('from', datetime.now().replace(day=1).strftime("%Y-%m-%d"))
         date_to = request.args.get('to', datetime.now().strftime("%Y-%m-%d"))
         
-        transactions = query(f"""
+        transactions = query("""
             SELECT 
                 je.entry_date,
                 je.voucher_number,
@@ -544,9 +598,9 @@ def get_cash_book():
             JOIN accounts a ON a.id = jel.account_id
             WHERE je.is_posted = 1
             AND a.account_code IN ('1000', '1010')
-            AND je.entry_date >= '{date_from}' AND je.entry_date <= '{date_to}'
+            AND je.entry_date >= ? AND je.entry_date <= ?
             ORDER BY je.entry_date, je.id
-        """)
+        """, (date_from, date_to))
         
         cash_in = 0.0
         cash_out = 0.0
@@ -591,6 +645,9 @@ def get_cash_book():
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
+# ============================================================
+# PARTY LEDGER
+# ============================================================
 @app.route("/api/reports/party-ledger/<int:party_id>")
 def get_party_ledger(party_id):
     try:
@@ -678,7 +735,11 @@ def get_party_ledger(party_id):
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
+# ============================================================
+# APPLICATION ENTRY POINT
+# ============================================================
 application = app
 
 if __name__ == "__main__":
-    app.run()
+    port = int(os.environ.get('PORT', 5001))
+    app.run(host='0.0.0.0', port=port, debug=True)
